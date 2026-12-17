@@ -4,10 +4,11 @@ import { http, HttpResponse } from 'msw'
 import type { ReactNode } from 'react'
 import { describe, expect, it } from 'vitest'
 
-import { useProviderModels, useProviders, useSandboxes } from '../queries'
+import { getSession } from '../client'
+import { useProviderModels, useProviders, useSandboxes, useSession } from '../queries'
 import { createQueryClient } from '@/app/query-client'
 import { usePreferences, type RefreshInterval } from '@/lib/preferences'
-import { server } from '@/test/server'
+import { server, setSession } from '@/test/server'
 
 describe('useSandboxes', () => {
   it('polls quickly while a sandbox changes phase, even with auto-refresh off', async () => {
@@ -154,5 +155,27 @@ describe('useProviders', () => {
     rerender({ ws: 'b' })
     await waitFor(() => expect(result.current.isPending).toBe(true))
     expect(result.current.data).toBeUndefined()
+  })
+})
+
+describe('useSession', () => {
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={createQueryClient()}>{children}</QueryClientProvider>
+  )
+
+  it('useSession exposes registryWritable and oauthRedirectUri', async () => {
+    void getSession(true).catch(() => {})
+    const { result } = renderHook(() => useSession(), { wrapper })
+    await waitFor(() => expect(result.current.data).toBeDefined())
+    expect(result.current.data?.registryWritable).toBe(true)
+    expect(result.current.data?.oauthRedirectUri).toBe('http://127.0.0.1:8787/callback')
+    expect(result.current.data?.csrf_token).toBe('token-1')
+
+    setSession({ registry_writable: false, oauth_redirect_uri: null })
+    void getSession(true).catch(() => {})
+    const off = renderHook(() => useSession(), { wrapper })
+    await waitFor(() => expect(off.result.current.data).toBeDefined())
+    expect(off.result.current.data?.registryWritable).toBe(false)
+    expect(off.result.current.data?.oauthRedirectUri).toBeNull()
   })
 })

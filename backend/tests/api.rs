@@ -1,5 +1,7 @@
 //! End-to-end tests of the HTTP API against an in-process fake gateway.
 
+mod common;
+
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
@@ -21,13 +23,14 @@ use openshell_webui::{
     audit::AuditLog,
     error::{status_with_error_info, status_with_reason},
     forward::{Forwards, Limits as ForwardLimits, StartForward, Target, texts},
-    gateway::{Gateways, Registry},
+    gateway::{Gateways, Registry, registry_write::RegistryWriter},
     http::router,
     local::{
         gateway_log::LogSource,
         host_dirs::{HostDirs, OUTSIDE_ROOTS},
     },
     models::{Limits, ModelDiscovery},
+    oauth,
     proto::{POOL, SERVICES},
     proto::{
         api::{
@@ -742,13 +745,28 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
     harness_full(read_only, updates, FakeGateway::default(), ModelDiscovery::new(vec![])).await
 }
 
+/// The redirect URI the harness gives browser sign-in unless a test asks for none.
+const OAUTH_REDIRECT: &str = "http://127.0.0.1:8787/callback";
+
+async fn harness_with_oauth(read_only: bool, updates: Updates, oauth_redirect: Option<&str>) -> Harness {
+    harness_on(read_only, updates, FakeGateway::default(), ModelDiscovery::new(vec![]), true, oauth_redirect).await
+}
+
 /// A gateway from before `SandboxUpdates`: only the `OpenShell` service.
 async fn harness_without_sandbox_updates() -> Harness {
-    harness_on(false, Updates::new(None), FakeGateway::default(), ModelDiscovery::new(vec![]), false).await
+    harness_on(
+        false,
+        Updates::new(None),
+        FakeGateway::default(),
+        ModelDiscovery::new(vec![]),
+        false,
+        Some(OAUTH_REDIRECT),
+    )
+    .await
 }
 
 async fn harness_full(read_only: bool, updates: Updates, fake: FakeGateway, models: ModelDiscovery) -> Harness {
-    harness_on(read_only, updates, fake, models, true).await
+    harness_on(read_only, updates, fake, models, true, Some(OAUTH_REDIRECT)).await
 }
 
 async fn harness_on(
@@ -757,6 +775,7 @@ async fn harness_on(
     fake: FakeGateway,
     models: ModelDiscovery,
     with_sandbox_updates: bool,
+    oauth_redirect: Option<&str>,
 ) -> Harness {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -799,6 +818,8 @@ async fn harness_on(
         host_dirs: HostDirs::new(std::slice::from_ref(&root)).unwrap(),
         models,
         forwards: Forwards::new(Duration::from_millis(100)),
+        oauth: oauth::Flows::new(oauth_redirect.map(str::to_owned)),
+        registry_writer: RegistryWriter::new(dir.path().to_path_buf()),
     });
     let app = router(state.clone());
     let dir = Arc::new(dir);
@@ -980,7 +1001,16 @@ async fn invalid_requests_are_rejected_before_the_gateway() {
 async fn session_and_convert() {
     let h = harness(true).await;
     let (_, body) = send(&h.app, get("/api/session")).await;
-    assert_eq!(body, json!({"csrf_token": CSRF, "read_only": true, "model_discovery": false}));
+    assert_eq!(
+        body,
+        json!({
+            "csrf_token": CSRF,
+            "read_only": true,
+            "model_discovery": false,
+            "registry_writable": true,
+            "oauth_redirect_uri": "http://127.0.0.1:8787/callback",
+        })
+    );
 
     let req = Request::post("/api/convert/profile")
         .header("host", HOST)
@@ -1000,6 +1030,79 @@ async fn session_reports_model_discovery_when_allowlisted() {
     let (status, body) = send(&h.app, get("/api/session")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["model_discovery"], true);
+}
+
+#[tokio::test]
+async fn session_reports_oauth_unavailable() {
+    let h = harness_with_oauth(false, Updates::new(None), None).await;
+    let (_, body) = send(&h.app, get("/api/session")).await;
+    assert_eq!(body["oauth_redirect_uri"], Value::Null);
+    assert_eq!(body["registry_writable"], true);
+    assert!(h.state.oauth.redirect_uri().is_none());
+}
+
+/// Loading the session (any page load) must not touch the CLI configuration.
+#[cfg(unix)]
+#[tokio::test]
+async fn session_changes_nothing_on_disk() {
+    use std::time::SystemTime;
+
+    /// Every path under `dir` (and `dir` itself) with its modification time.
+    fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, SystemTime)> {
+        let mut out = vec![(dir.to_path_buf(), std::fs::metadata(dir).unwrap().modified().unwrap())];
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                out.extend(snapshot(&path));
+            } else {
+                out.push((path.clone(), std::fs::metadata(&path).unwrap().modified().unwrap()));
+            }
+        }
+        out.sort();
+        out
+    }
+    // An old time, so that any change shows whatever the clock resolution.
+    let age = |dir: &std::path::Path| {
+        std::fs::File::open(dir).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000)).unwrap()
+    };
+
+    for read_only in [true, false] {
+        let h = harness(read_only).await;
+        let root = h.dir.path();
+        let gws = root.join("gateways");
+        age(&gws);
+        age(root);
+        let before = snapshot(root);
+        let (_, body) = send(&h.app, get("/api/session")).await;
+        assert_eq!(body["registry_writable"], true, "read_only: {read_only}");
+        assert_eq!(snapshot(root), before, "existing gateways/, read_only: {read_only}");
+
+        std::fs::remove_dir_all(&gws).unwrap();
+        age(root);
+        let before = snapshot(root);
+        let (_, body) = send(&h.app, get("/api/session")).await;
+        assert_eq!(body["registry_writable"], true, "read_only: {read_only}");
+        assert_eq!(snapshot(root), before, "no gateways/, read_only: {read_only}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_reports_a_read_only_registry() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness(false).await;
+    let gws = h.dir.path().join("gateways");
+    std::fs::set_permissions(&gws, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let root = std::fs::write(gws.join(".root-probe"), b"x").is_ok();
+    let (_, body) = send(&h.app, get("/api/session")).await;
+    std::fs::set_permissions(&gws, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if root {
+        eprintln!("skipped: running with permission overrides (root)");
+        return;
+    }
+    assert_eq!(body["registry_writable"], false);
+    let (_, body) = send(&h.app, get("/api/session")).await;
+    assert_eq!(body["registry_writable"], true, "checked on every call");
 }
 
 #[tokio::test]

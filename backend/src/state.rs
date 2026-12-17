@@ -6,9 +6,10 @@ use crate::{
     about::Updates,
     audit::AuditLog,
     forward::Forwards,
-    gateway::Gateways,
+    gateway::{Gateways, registry_write::RegistryWriter},
     local::{docker::Docker, gateway_log::LogSource, host_dirs::HostDirs},
     models::ModelDiscovery,
+    oauth,
 };
 
 pub struct Inner {
@@ -31,6 +32,10 @@ pub struct Inner {
     pub models: ModelDiscovery,
     /// Port forwards to sandboxes.
     pub forwards: Forwards,
+    /// Browser sign-in flows (OAuth authorization code + PKCE).
+    pub oauth: oauth::Flows,
+    /// The only writer of the OpenShell CLI registry.
+    pub registry_writer: RegistryWriter,
 }
 
 #[derive(Clone)]

@@ -17,6 +17,7 @@ pub mod gateway;
 pub mod http;
 pub mod local;
 pub mod models;
+pub mod oauth;
 pub mod proto;
 pub mod redact;
 pub mod reflect;
@@ -37,7 +38,7 @@ use crate::{
     audit::AuditLog,
     config::Config,
     forward::Forwards,
-    gateway::{Gateways, Registry},
+    gateway::{Gateways, Registry, registry_write::RegistryWriter},
     local::{docker::Docker, gateway_log::LogSource, host_dirs::HostDirs},
     models::ModelDiscovery,
     state::{AppState, Inner},
@@ -57,6 +58,11 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
     }
     // A configured root that is missing or not a directory stops startup.
     let host_dirs = HostDirs::new(&config.mount_root)?;
+    let redirect_uri = oauth::redirect_uri_for(addr);
+    if redirect_uri.is_none() {
+        tracing::info!("browser sign-in is off: the WebUI listens on {addr}, not 127.0.0.1");
+    }
+    let registry_writer = RegistryWriter::new(registry.dir().to_path_buf());
     let state = AppState::new(Inner {
         gateway_logs: LogSource::detect(config.gateway_log_dir.clone()).await,
         audit: AuditLog::new(config.audit_log.clone().unwrap_or_else(AuditLog::default_path)),
@@ -70,7 +76,10 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
         host_dirs,
         models: ModelDiscovery::new(config.model_discovery_endpoint.clone()),
         forwards: Forwards::new(forward::HEALTH_INTERVAL),
+        oauth: oauth::Flows::new(redirect_uri),
+        registry_writer,
     });
+    state.oauth.spawn_expiry_sweep();
     Ok((listener, state))
 }
 
