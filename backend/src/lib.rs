@@ -15,6 +15,7 @@ pub mod files;
 pub mod gateway;
 pub mod http;
 pub mod local;
+pub mod models;
 pub mod proto;
 pub mod redact;
 pub mod reflect;
@@ -35,6 +36,7 @@ use crate::{
     config::Config,
     gateway::{Gateways, Registry},
     local::{docker::Docker, gateway_log::LogSource, host_dirs::HostDirs},
+    models::ModelDiscovery,
     state::{AppState, Inner},
 };
 
@@ -63,6 +65,7 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
         write_timeout: WRITE_TIMEOUT.max(config.timeout()),
         updates: Updates::new((!config.no_update_check).then(|| about::LATEST_RELEASE_URL.to_owned())),
         host_dirs,
+        models: ModelDiscovery::new(config.model_discovery_endpoint.clone()),
     });
     Ok((listener, state))
 }

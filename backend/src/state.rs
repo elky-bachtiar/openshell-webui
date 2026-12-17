@@ -7,6 +7,7 @@ use crate::{
     audit::AuditLog,
     gateway::Gateways,
     local::{docker::Docker, gateway_log::LogSource, host_dirs::HostDirs},
+    models::ModelDiscovery,
 };
 
 pub struct Inner {
@@ -25,6 +26,8 @@ pub struct Inner {
     pub updates: Updates,
     /// Host folders the browser may list and pick as mounts.
     pub host_dirs: HostDirs,
+    /// Model lookups for the Providers page (off without an allowlist).
+    pub models: ModelDiscovery,
 }
 
 #[derive(Clone)]
