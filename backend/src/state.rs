@@ -9,7 +9,7 @@ use crate::{
     gateway::{Gateways, registry_write::RegistryWriter},
     local::{docker::Docker, gateway_log::LogSource, host_dirs::HostDirs},
     models::ModelDiscovery,
-    oauth,
+    oauth, provider_oauth,
 };
 
 pub struct Inner {
@@ -36,6 +36,8 @@ pub struct Inner {
     pub oauth: oauth::Flows,
     /// The only writer of the OpenShell CLI registry.
     pub registry_writer: RegistryWriter,
+    /// Serializes provider OAuth completions per credential.
+    pub credential_locks: provider_oauth::CredentialLocks,
 }
 
 #[derive(Clone)]

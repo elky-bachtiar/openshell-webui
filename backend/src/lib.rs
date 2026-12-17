@@ -20,6 +20,7 @@ pub mod local;
 pub mod models;
 pub mod oauth;
 pub mod proto;
+pub mod provider_oauth;
 pub mod redact;
 pub mod reflect;
 pub mod rpcs;
@@ -80,6 +81,7 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
         forwards: Forwards::new(forward::HEALTH_INTERVAL),
         oauth: oauth::Flows::new(redirect_uri),
         registry_writer,
+        credential_locks: Default::default(),
     });
     state.oauth.spawn_expiry_sweep();
     Ok((listener, state))

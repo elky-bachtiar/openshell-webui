@@ -159,6 +159,19 @@ export const api = {
       body,
     ),
 
+  /** Starts a provider's browser authorization; the backend keeps every token. */
+  providerOAuthAuthorize: (
+    gw: string,
+    ws: string,
+    provider: string,
+    body: { credential_key: string; issuer: string; client_id: string },
+  ) =>
+    // `credential_key`: the key the backend resolved; this flow configures and rotates it.
+    post<{ flow_id: string; authorize_url: string; credential_key?: string }>(
+      `${gwBase(gw)}/providers/${encodeURIComponent(provider)}/oauth-authorize${query({ workspace: ws })}`,
+      body,
+    ),
+
   /** Converts CLI YAML, proto YAML or protojson into a proto policy. */
   convertPolicy: (text: string) => post<SandboxPolicy>('/api/convert/policy', text),
   convertProfile: (text: string) => post<ProviderProfile>('/api/convert/profile', text),

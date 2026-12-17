@@ -522,6 +522,7 @@ fn web(t: FlowTimeouts) -> Web {
         forwards: openshell_webui::forward::Forwards::new(Duration::from_millis(100)),
         oauth: flows(t),
         registry_writer: RegistryWriter::new(dir.path().to_path_buf()),
+        credential_locks: Default::default(),
     });
     Web { app: router(state.clone()), state, dir }
 }

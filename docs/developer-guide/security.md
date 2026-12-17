@@ -18,7 +18,7 @@ The WebUI holds the keys to your gateways and has no login. Anyone who can send 
 | Loopback by default; unknown `Host` headers are rejected | `--addr` default in `backend/src/config.rs`; `allowed_hosts` in `backend/src/state.rs`; `check` in `guard.rs` |
 | Host folder listing is read-only, directories only, and confined to `--mount-root` | `HostDirs` in `backend/src/local/host_dirs.rs`; `dirs` in `backend/src/http/local.rs` |
 | `script-src 'self'`, no third-party CDNs or fonts | `CSP` in `backend/src/http/mod.rs`; `frontend/public/theme-init.js`; `@fontsource-variable/geist` |
-| OAuth codes, PKCE verifiers, tokens and `state` never leave the backend | `backend/src/oauth/`: fixed error texts, `Tokens` with a redacted `Debug` and no `Serialize`, `state` only inside the authorization URL; tests in `backend/tests/oauth.rs` (`no_secret_reaches_logs_or_audit`) |
+| OAuth codes, PKCE verifiers, tokens and `state` never leave the backend | `backend/src/oauth/`: fixed error texts, `Tokens` with a redacted `Debug` and no `Serialize`, `state` only inside the authorization URL; tests in `backend/tests/oauth.rs` (`no_secret_reaches_logs_or_audit`) and, for provider authorization, `authorize_round_trip_saves_material_without_leaking` in `backend/tests/api.rs` |
 | Request logs record the path, never the query | `make_span_with` on the `TraceLayer` in `backend/src/http/mod.rs` |
 | Only `registry_write.rs` writes the CLI registry, never through a symlink | `RegistryWriter` and `RegistryTxn` in `backend/src/gateway/registry_write.rs` |
 | No `unsafe` code | `unsafe_code = "forbid"` in `backend/Cargo.toml` |
@@ -80,6 +80,16 @@ Features that need OAuth tokens (provider refresh, gateway login) run the author
 - The callback pages are static HTML without script and carry the usual CSP, `no-referrer` and `no-store`. An IdP `error=` is shown only when it is a registered RFC 6749 or OIDC code; `error_description` never is.
 - The code, verifier and tokens are never in a response, a log line, an audit record or an error text. Request logs record the path only.
 - Lifecycle limits bound memory: 8 flows in progress, one per feature key, 120 s to authorize, 10 s to exchange, 60 s to complete, 60 s of retention.
+
+### Provider OAuth authorization
+
+`backend/src/provider_oauth.rs` runs the CLI's `provider refresh authorize` in the backend:
+
+- The refresh token exists only inside the completion handler (`Completion::run`). It goes into one `ConfigureProviderRefresh` request message and nowhere else: not in a response, a flow status, a log line, an audit record or an error text. A missing or blank refresh token fails with a fixed text before any gateway call.
+- Start captures a snapshot: the provider's object id, type and `profile_workspace`, the resolved profile id and scope, the credential key, its strategy and normalized `refresh.token_url`, and the gateway registration's fingerprint. The completion re-captures it under a per-credential lock (`CredentialLocks`, keyed like the flow) and writes nothing if anything changed ("…changed during sign-in. Nothing was saved…") or if the flow was cancelled meanwhile (`oauth::flow_cancelled`). Configure and Rotate of one credential therefore never interleave, and the flow key allows one active authorization per credential.
+- A completion answers within 50 s, under the flow's 60 s deadline. Configure and Rotate run in their own task that holds the credential lock, so a deadline never drops a write halfway and every write is audited. A save still unconfirmed at 50 s reports "the gateway has not confirmed the outcome of the request"; a rotation still running, or whose call ended without the gateway's verdict (a timeout, a broken connection, or an answer whose status is missing or says neither success nor failure), reports "Refresh material was saved, but the first rotation had not finished or was not confirmed…", and the dialog offers no retry. Only a confirmed rotation failure offers **Rotate now**, for the `credential_key` the start response returned.
+- The discovered token endpoint must equal the profile's `refresh.token_url` after normalization; otherwise nothing is redirected.
+- Audit: a `ProviderOAuthAuthorize` start entry and one outcome entry (from the completion, or from `on_failure` when the flow ended before it), plus one entry per gateway write (`ConfigureProviderRefresh`, `RotateProviderCredential`). Targets are only `provider`, `credential_key` and `step`; never material. Configure errors use `sensitive`'s fixed texts, and Rotate errors never carry the gateway's text.
 
 ## CLI registry writes
 
