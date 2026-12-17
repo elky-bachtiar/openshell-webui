@@ -10,6 +10,7 @@ mod oauth;
 mod proto_json;
 mod provider_oauth;
 pub(crate) mod reads;
+mod registry;
 mod terminal;
 mod watch;
 
@@ -46,6 +47,7 @@ pub fn router(state: AppState) -> Router {
         .merge(watch::routes())
         .merge(oauth::routes())
         .merge(provider_oauth::routes())
+        .merge(registry::routes())
         .fallback(assets::fallback)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
         .layer(DefaultBodyLimit::max(MAX_BODY))

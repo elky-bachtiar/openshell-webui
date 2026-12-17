@@ -106,8 +106,8 @@ impl Registry {
     }
 
     fn active_name(&self) -> Option<String> {
-        if let Some(v) = std::env::var("OPENSHELL_GATEWAY").ok().filter(|v| !v.trim().is_empty()) {
-            return Some(v.trim().to_owned());
+        if let Some(v) = env_override() {
+            return Some(v);
         }
         fs::read_to_string(self.dir.join("active_gateway")).ok().map(|s| s.trim().to_owned())
     }
@@ -121,6 +121,12 @@ fn config_base(xdg: Option<OsString>, home: Option<PathBuf>) -> PathBuf {
         .or_else(|| home.map(|h| h.join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"))
         .join("openshell")
+}
+
+/// The trimmed `$OPENSHELL_GATEWAY`, when set and non-empty: it overrides the
+/// CLI's `active_gateway` file.
+pub fn env_override() -> Option<String> {
+    std::env::var("OPENSHELL_GATEWAY").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
 /// A gateway name the CLI accepts: `[A-Za-z0-9._-]{1,64}`, not `.` or `..`.

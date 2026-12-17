@@ -1,6 +1,6 @@
 //! Shared application state, built once at startup and cloned into handlers.
 
-use std::{collections::HashSet, net::SocketAddr, ops::Deref, sync::Arc, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, ops::Deref, path::PathBuf, sync::Arc, time::Duration};
 
 use crate::{
     about::Updates,
@@ -38,6 +38,8 @@ pub struct Inner {
     pub registry_writer: RegistryWriter,
     /// Serializes provider OAuth completions per credential.
     pub credential_locks: provider_oauth::CredentialLocks,
+    /// Where `openshell gateway add --local` looks for the client TLS bundle.
+    pub local_tls_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
