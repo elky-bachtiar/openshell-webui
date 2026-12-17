@@ -29,14 +29,16 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/forward/` | Port forwarding: `mod.rs` targets, texts and limits; `conn.rs` one connection (`open_stream`, `relay`); `registry.rs` `Forwards` (listeners, health loop, stop, shutdown); `ssh.rs` the SSH arm (lookup, session grant); `replica.rs` replica routing (`open_routed`) |
 | `src/ssh_host_key.rs` | SSH host key fingerprints and `HostKeyGate`, the inbound gate of SSH ports |
 | `src/about.rs` | WebUI and CLI versions, cached latest-release check |
+| `src/diagnostics.rs` | `collect`: `docker info` and every gateway's `Health` at once, each within 5 s; OIDC token state through `oidc_token::token_state`; fixed error texts only |
+| `src/ssh_config.rs` | `render`: the CLI's `sandbox ssh-config` block and known-hosts pin path, as pure text; `shell_escape`, `cli_command` |
 | `src/gateway/registry.rs` | Reads the CLI gateway registry; `is_gateway_name` |
 | `src/gateway/registry_write.rs` | The only writer of the CLI registry: `RegistryWriter` (`is_writable`, `exists`, `fingerprint`) and `RegistryTxn` guards (`transaction` shared, `transaction_exclusive` for create, remove and `active_gateway`); atomic writes with CLI modes, symlinks refused |
 | `src/gateway/oidc_token.rs` | `TokenState` and `token_state`: the OIDC token file's state, bounded read, symlink refused; the client's bearer token comes from the same parser |
-| `src/gateway/client.rs` | Channel per gateway: mTLS, OIDC, plaintext; unary and server-streaming calls |
+| `src/gateway/client.rs` | Channel per gateway: mTLS, OIDC, plaintext; unary and server-streaming calls; `health` without the OIDC bearer |
 | `src/gateway/codec.rs` | `DynamicCodec` for `DynamicMessage` |
 | `src/gateway/mod.rs` | `Gateways`: connection pool, `call`, `call_json`, `list_all` |
 | `src/oauth/` | Browser sign-in: `discover` (OIDC discovery), PKCE S256, the code exchange, and `Flows`, the in-memory flow store with keys, deadlines and single completion |
-| `src/local/` | `docker.rs` container stats, `gateway_log.rs` local gateway log, `command.rs` CLI runner |
+| `src/local/` | `docker.rs` container stats and `server_version`, `gateway_log.rs` local gateway log, `command.rs` CLI runner, timed `run` without stderr, and `which` |
 | `src/http/mod.rs` | Router, layers, security headers, CSP |
 | `src/http/guard.rs` | Host, `Sec-Fetch-Site`, Origin and CSRF checks |
 | `src/http/reads.rs` | Read routes and their factories |
@@ -44,7 +46,7 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/http/watch.rs` | SSE watch |
 | `src/http/terminal.rs` | WebSocket terminal |
 | `src/http/files.rs` | File browser routes |
-| `src/http/local.rs` | Local containers and gateway log routes |
+| `src/http/local.rs` | Local containers, gateway log and diagnostics routes |
 | `src/http/forwards.rs` | Port-forward routes |
 | `src/http/oauth.rs` | `GET /callback` (static pages) and the flow status route |
 | `src/http/proto_json.rs` | `ProtoJson`, the redacting response type |
@@ -87,6 +89,7 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/gw/{gw}/sandboxes/{name}/effective-policy` | `reads.rs` | Policy fields of `GetSandboxConfig` |
 | `GET /api/gw/{gw}/sandboxes/{name}/policy-history` | `reads.rs` | `ListSandboxPolicies` without bodies |
 | `GET /api/gw/{gw}/sandboxes/{name}/logs` | `reads.rs` | `GetSandboxLogs`; `n`, `source`, `level`, `since` |
+| `GET /api/gw/{gw}/sandboxes/{name}/ssh-config?workspace=` | `reads.rs` | `{text, cli_found, cli_command}`: the CLI's SSH config block. No gateway call; `*` is a 400 `ssh-config needs the sandbox's workspace`; a config or CLI path that an SSH config cannot hold is a 500 with a fixed text |
 | `GET /api/gw/{gw}/sandboxes/{name}/watch` | `watch.rs` | SSE over `WatchSandbox` |
 | `GET /api/gw/{gw}/sandboxes/{name}/exec` | `terminal.rs` | WebSocket terminal |
 | `GET`, `DELETE /api/gw/{gw}/sandboxes/{name}/files?path=` | `files.rs` | List a directory, delete a path |
@@ -100,6 +103,7 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/forwards` | `forwards.rs` | Every port forward, on all gateways |
 | `POST /api/gw/{gw}/sandboxes/{name}/forwards?workspace=` | `forwards.rs` | Start a forward. Body: the target (`{"kind":"tcp","target_port":8080,"target_host"?}`) plus optional `local_port`; audited as `ForwardStart` |
 | `DELETE /api/forwards/{id}` | `forwards.rs` | Stop a forward, or remove an ended one; audited as `ForwardStop` |
+| `GET /api/diagnostics` | `local.rs` | `{docker: {available, version?, docker_host?, error?}, gateways: [{name, auth_mode, health: ok\|error, error?, latency_ms?, oidc_token: {state, expires_at?} \| null, login_prompt_required}]}`. `docker_host` holds only scheme, host and port, or a socket path, else a fixed text. Not audited; allowed in read-only mode |
 
 Anything else under `/api/` is a JSON 404 from `assets.rs`.
 

@@ -4,6 +4,7 @@ import type {
   About,
   AuditLog,
   Container,
+  Diagnostics,
   FileListing,
   ForwardInfo,
   Gateway,
@@ -165,6 +166,7 @@ export const api = {
   containers: () => request<Container[]>('/api/local/containers'),
   mountRoots: () => request<MountRoots>('/api/local/mount-roots'),
   dirs: (path: string) => request<HostDirListing>(`/api/local/dirs${query({ path })}`),
+  diagnostics: () => request<Diagnostics>('/api/diagnostics'),
   gatewayLog: (n: number) => request<GatewayLog>(`/api/local/gateway-log${query({ n })}`),
   audit: (n: number) => request<AuditLog>(`/api/audit${query({ n })}`),
 

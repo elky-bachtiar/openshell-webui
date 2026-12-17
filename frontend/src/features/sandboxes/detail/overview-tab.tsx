@@ -2,6 +2,7 @@ import { TriangleAlertIcon } from 'lucide-react'
 
 import { ProvidersCard } from './providers-card'
 import { ServicesCard } from './services-card'
+import { SshCard } from './ssh-card'
 import { Chips } from '@/components/common/chips'
 import { columnsFor } from '@/components/common/columns'
 import { DataTable } from '@/components/common/data-table'
@@ -204,6 +205,7 @@ export function OverviewTab({ gw, sandbox }: { gw: string; sandbox: Sandbox }) {
             workspace={refOf(sandbox).workspace}
             hostKeyFingerprint={sandbox.host_key_fingerprint ?? ''}
           />
+          <SshCard gw={gw} sandboxRef={refOf(sandbox)} />
         </div>
       </div>
 
