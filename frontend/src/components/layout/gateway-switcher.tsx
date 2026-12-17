@@ -1,5 +1,14 @@
-import { CheckIcon, ChevronsUpDownIcon, PlusIcon, ServerIcon, TerminalIcon } from 'lucide-react'
+import {
+  CheckIcon,
+  ChevronsUpDownIcon,
+  LogInIcon,
+  PlusIcon,
+  ServerIcon,
+  TerminalIcon,
+} from 'lucide-react'
 import { useState } from 'react'
+
+import { useHealth } from '@/api/queries'
 
 import {
   DropdownMenu,
@@ -13,6 +22,8 @@ import {
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar'
 import { AddGatewayDialog } from '@/features/gateway-registry/add-gateway-dialog'
 import { renderGatewayLogin } from '@/features/gateway-registry/login-slot'
+import { isOidcSignedOut } from '@/features/gateway/gateway-auth'
+import { GatewayLoginDialog } from '@/features/gateway/gateway-login-button'
 import { useCanWrite, useScope } from '@/hooks/use-scope'
 import { usePreferences } from '@/lib/preferences'
 
@@ -23,6 +34,9 @@ export function GatewaySwitcher() {
   const list = gateways.data ?? []
   const canWrite = useCanWrite()
   const [adding, setAdding] = useState(false)
+  const health = useHealth(gw)
+  const signedOut = gateway !== undefined && isOidcSignedOut(health.error, gateway)
+  const [loginOpen, setLoginOpen] = useState(false)
 
   return (
     <SidebarMenu>
@@ -38,7 +52,7 @@ export function GatewaySwitcher() {
               <span className="truncate font-semibold">OpenShell WebUI</span>
               <span className="truncate text-xs text-muted-foreground">
                 {gw
-                  ? `${gw} · ${gateway?.local ? 'local' : 'remote'}`
+                  ? `${gw} · ${signedOut ? 'signed out' : gateway?.local ? 'local' : 'remote'}`
                   : gateways.isPending
                     ? 'Loading…'
                     : 'No gateway'}
@@ -66,6 +80,17 @@ export function GatewaySwitcher() {
               ))}
               {!list.length && <DropdownMenuItem disabled>No gateways registered</DropdownMenuItem>}
             </DropdownMenuGroup>
+            {signedOut && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuGroup>
+                  <DropdownMenuItem onClick={() => setLoginOpen(true)}>
+                    <LogInIcon />
+                    Log in to {gw}…
+                  </DropdownMenuItem>
+                </DropdownMenuGroup>
+              </>
+            )}
             <DropdownMenuSeparator />
             <DropdownMenuGroup>
               {canWrite ? (
@@ -81,6 +106,16 @@ export function GatewaySwitcher() {
           </DropdownMenuContent>
         </DropdownMenu>
         <AddGatewayDialog open={adding} onOpenChange={setAdding} loginAction={renderGatewayLogin} />
+        {/* Outside the menu content: closing the menu keeps the dialog and its sign-in.
+            Keyed by gateway, so another gateway's dialog starts fresh. */}
+        {gateway && (
+          <GatewayLoginDialog
+            key={gateway.name}
+            gateway={gateway}
+            open={loginOpen}
+            onOpenChange={setLoginOpen}
+          />
+        )}
       </SidebarMenuItem>
     </SidebarMenu>
   )

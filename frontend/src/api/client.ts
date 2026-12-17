@@ -153,6 +153,15 @@ export const api = {
   /** Makes a gateway the CLI's active one (`openshell gateway select`). */
   setDefaultGateway: (name: string) =>
     post<SetDefaultGatewayResponse>(`/api/gateways/${encodeURIComponent(name)}/default`, {}),
+  /** Starts an OIDC sign-in to a gateway (`openshell gateway login`). */
+  gatewayLogin: (name: string) =>
+    post<{ flow_id: string; authorize_url: string }>(
+      `/api/gateways/${encodeURIComponent(name)}/login`,
+      {},
+    ),
+  /** Signs out of an OIDC gateway (`openshell gateway logout`). */
+  gatewayLogout: (name: string) =>
+    post<Record<string, never>>(`/api/gateways/${encodeURIComponent(name)}/logout`, {}),
   about: () => request<About>('/api/about'),
 
   /** GET a gateway read endpoint, e.g. get(gw, 'sandboxes', { workspace }). */

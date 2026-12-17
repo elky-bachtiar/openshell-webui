@@ -83,6 +83,7 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
         registry_writer,
         credential_locks: Default::default(),
         local_tls_dirs: gateway::local_tls::dirs_from_env(),
+        login_epochs: Default::default(),
     });
     state.oauth.spawn_expiry_sweep();
     Ok((listener, state))

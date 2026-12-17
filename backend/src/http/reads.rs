@@ -113,7 +113,9 @@ pub fn sandbox_name(name: &str) -> Result<&str, ApiError> {
 }
 
 async fn gateways(State(s): State<AppState>) -> ApiResult<Json<Vec<Gateway>>> {
-    Ok(Json(s.gateways.registry().list()?))
+    let mut list = s.gateways.registry().list()?;
+    crate::gateway::login::annotate_token_states(&mut list).await;
+    Ok(Json(list))
 }
 
 /// A method without arguments.

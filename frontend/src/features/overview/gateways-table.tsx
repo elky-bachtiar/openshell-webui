@@ -18,6 +18,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { useGatewayActions } from '@/features/gateway-registry/gateway-actions'
+import { GatewayAuthActions } from '@/features/gateway/gateway-login-button'
 import { useCanWrite, useScope } from '@/hooks/use-scope'
 import { enumLabel } from '@/lib/format'
 import { usePreferences } from '@/lib/preferences'
@@ -109,6 +110,22 @@ function RowActions({ g, actions }: { g: Gateway; actions: ReturnType<typeof use
   )
 }
 
+/** Log in / Log out, with a warning for an expired or unreadable token. */
+function SignIn({ gateway }: { gateway: Gateway }) {
+  const warning =
+    gateway.oidc_token === 'expired'
+      ? 'Expired'
+      : gateway.oidc_token === 'unreadable'
+        ? 'Unreadable'
+        : undefined
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {warning && <StatusBadge tone="warning">{warning}</StatusBadge>}
+      <GatewayAuthActions gateway={gateway} />
+    </div>
+  )
+}
+
 const col = columnsFor<Gateway>()
 
 /** Every gateway registered in the CLI, with live health. */
@@ -158,6 +175,11 @@ export function GatewaysTable() {
         header: 'Your roles',
         cell: ({ row }) => <Roles gw={row.original.name} />,
         meta: { className: 'hidden @3xl/table:table-cell' },
+      }),
+      col.display({
+        id: 'signin',
+        header: 'Sign-in',
+        cell: ({ row }) => <SignIn gateway={row.original} />,
       }),
       col.display({
         id: 'actions',

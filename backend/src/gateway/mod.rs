@@ -5,6 +5,7 @@ mod client;
 mod codec;
 pub mod endpoint;
 pub mod local_tls;
+pub mod login;
 pub mod oidc_token;
 pub mod registry;
 pub mod registry_ops;

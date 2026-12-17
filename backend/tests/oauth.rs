@@ -524,6 +524,7 @@ fn web(t: FlowTimeouts) -> Web {
         registry_writer: RegistryWriter::new(dir.path().to_path_buf()),
         credential_locks: Default::default(),
         local_tls_dirs: vec![dir.path().join("local-tls")],
+        login_epochs: Default::default(),
     });
     Web { app: router(state.clone()), state, dir }
 }

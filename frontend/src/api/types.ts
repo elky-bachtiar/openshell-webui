@@ -43,6 +43,8 @@ export interface Gateway {
   oidc_issuer?: string
   active: boolean
   local: boolean
+  /** OIDC gateways only: the state of the CLI token file (never the token). */
+  oidc_token?: 'valid' | 'expired' | 'missing' | 'unreadable'
 }
 
 /** The body of `POST /api/gateways` (`openshell gateway add`). */

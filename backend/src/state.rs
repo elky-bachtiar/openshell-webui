@@ -6,7 +6,7 @@ use crate::{
     about::Updates,
     audit::AuditLog,
     forward::Forwards,
-    gateway::{Gateways, registry_write::RegistryWriter},
+    gateway::{Gateways, login::LoginEpochs, registry_write::RegistryWriter},
     local::{docker::Docker, gateway_log::LogSource, host_dirs::HostDirs},
     models::ModelDiscovery,
     oauth, provider_oauth,
@@ -40,6 +40,8 @@ pub struct Inner {
     pub credential_locks: provider_oauth::CredentialLocks,
     /// Where `openshell gateway add --local` looks for the client TLS bundle.
     pub local_tls_dirs: Vec<PathBuf>,
+    /// Per-gateway logout counters that stop a login started before a logout.
+    pub login_epochs: LoginEpochs,
 }
 
 #[derive(Clone)]
