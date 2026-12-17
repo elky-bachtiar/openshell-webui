@@ -1,10 +1,12 @@
 import { keepPreviousData, useQuery, type UseQueryOptions } from '@tanstack/react-query'
 
 import { api } from './client'
+import { ApiError, isPermissionDenied, isUnimplemented } from './errors'
 import type { RpcMethod, RpcRequest, RpcResponse } from './rpc'
 import { ALL_WORKSPACES, type ProviderModelsResult } from './types'
 import { usePreferences } from '@/lib/preferences'
 import { isTransitional, sandboxPhase } from '@/lib/sandbox'
+import type { Provider } from '@/gen/datamodel'
 import type * as pb from '@/gen/openshell'
 import type * as sb from '@/gen/sandbox'
 
@@ -220,6 +222,85 @@ export const useServices = (gw: string, ws: string) =>
   useGwGet<pb.ListServicesResponse>(gw, 'services', { workspace: ws })
 export const useTemplates = (gw: string, ws: string) =>
   useGwGet<pb.ListSandboxTemplatesResponse>(gw, 'templates', { workspace: ws })
+
+/** Errors that will not go away by asking again: stop polling, retrying and focus refetches. */
+const permanent = (e: unknown) => isUnimplemented(e) || isPermissionDenied(e)
+
+/**
+ * Workspace secrets (metadata only). Secrets exist per workspace, so nothing
+ * is sent for all workspaces. No placeholder data: another scope's list must
+ * never stand in while this one loads.
+ */
+export function useSecrets(gw: string, ws: string) {
+  const base = useRefetchInterval()
+  return useGwGet<pb.ListSecretsResponse>(
+    gw,
+    'secrets',
+    { workspace: ws },
+    {
+      placeholderData: undefined,
+      enabled: ws !== ALL_WORKSPACES,
+      retry: (n, e) => !(permanent(e) || (e instanceof ApiError && e.status < 500)) && n < 2,
+      refetchInterval: (q) => (permanent(q.state.error) ? false : base),
+      refetchOnWindowFocus: (q) => !permanent(q.state.error),
+    },
+  )
+}
+
+/**
+ * One secret, always fetched fresh on mount: edit dialogs initialize from
+ * data with `isFetchedAfterMount` so they capture the current resource version.
+ */
+export const useSecret = (gw: string, ws: string, name: string) =>
+  useGwGet<pb.SecretResponse>(
+    gw,
+    `secrets/${encodeURIComponent(name)}`,
+    { workspace: ws },
+    {
+      placeholderData: undefined,
+      refetchOnMount: 'always',
+      staleTime: 0,
+      refetchInterval: false,
+      refetchOnWindowFocus: false,
+      enabled: !!name && ws !== ALL_WORKSPACES,
+    },
+  )
+
+/**
+ * The profile a provider was created from, in the scope the provider names
+ * (`profile_workspace`: empty is platform scope, else the provider's own
+ * workspace), never the selected workspace. Any other value is an invalid
+ * cross-workspace reference: the query stays disabled. Undefined data means
+ * loading or unresolvable.
+ */
+export function useProviderProfileFor(gw: string, provider: Provider) {
+  const profileWs = provider.profile_workspace ?? ''
+  const valid = profileWs === '' || profileWs === (provider.metadata?.workspace || 'default')
+  const id = provider.type ?? ''
+  // An explicit scope in the key: a workspace named "platform" is not platform scope.
+  const scope = profileWs
+    ? ({ kind: 'workspace', workspace: profileWs } as const)
+    : ({ kind: 'platform' } as const)
+  return useQuery({
+    queryKey: ['gw', gw, 'call', 'GetProviderProfile', scope, { id }],
+    queryFn: async () => {
+      const res = profileWs
+        ? await api.call(gw, 'GetProviderProfile', { id }, profileWs)
+        : await api.call(gw, 'GetProviderProfile', { id }, '', true)
+      // The gateway names the scope it answered from (empty on older gateways):
+      // a different one is unresolvable, never used for compatibility.
+      const got = res.profile?.scope
+      if (got && got !== scope.kind) throw new Error('The profile came from another scope.')
+      return res
+    },
+    enabled: !!gw && !!id && valid,
+    placeholderData: undefined,
+    retry: false,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+    staleTime: 60_000,
+  })
+}
 
 // ---------- local machine and WebUI ----------
 

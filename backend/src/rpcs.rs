@@ -69,7 +69,20 @@ const ALLOWED: &[(&str, Access)] = &[
     ("ListWorkspaceMembers", Read),
     ("AddWorkspaceMember", Write),
     ("RemoveWorkspaceMember", Write),
+    // Workspace secrets (RevealSecret and SetSecretRefreshUse are operator-only; never allowlisted).
+    ("CreateSecret", Write),
+    ("UpdateSecret", Write),
+    ("DeleteSecret", Write),
 ];
+
+/// Methods on resources that exist per workspace only: refused with
+/// `?workspace=*` (secrets).
+const NAMED_WORKSPACE_ONLY: &[&str] = &["CreateSecret", "UpdateSecret", "DeleteSecret"];
+
+/// Whether `method` must target one named workspace.
+pub fn named_workspace_only(method: &str) -> bool {
+    NAMED_WORKSPACE_ONLY.contains(&method)
+}
 
 /// Methods that also act on platform profiles, shared by every workspace:
 /// called without a workspace scope (`?scope=platform`). The gateway allows
@@ -136,12 +149,15 @@ mod tests {
             "RevealSecret",
             "GetSandboxProviderAccessToken",
             "InlineProviderRefreshSecrets",
+            "SetSecretRefreshUse",
         ] {
             assert_eq!(lookup(name), None, "{name}");
         }
         // Gateway methods that reveal or copy secret material; they must exist
         // so a typo cannot make the check above vacuous.
-        for name in ["RevealSecret", "GetSandboxProviderAccessToken", "InlineProviderRefreshSecrets"] {
+        for name in
+            ["RevealSecret", "GetSandboxProviderAccessToken", "InlineProviderRefreshSecrets", "SetSecretRefreshUse"]
+        {
             assert!(reflect::method(name).is_ok(), "{name} is not a gateway method");
         }
         assert_eq!(lookup("DeleteSandbox"), Some(Write));
@@ -168,5 +184,17 @@ mod tests {
     #[test]
     fn update_timeout_never_shortens_a_longer_configured_timeout() {
         assert_eq!(call_timeout("UpdateSandbox", Duration::from_secs(600)), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn secret_writes_are_allowlisted_and_named_only() {
+        for name in ["CreateSecret", "UpdateSecret", "DeleteSecret"] {
+            assert_eq!(lookup(name), Some(Write), "{name}");
+            assert!(named_workspace_only(name), "{name}");
+        }
+        // Reads go through the dedicated GET routes only.
+        assert_eq!(lookup("GetSecret"), None);
+        assert_eq!(lookup("ListSecrets"), None);
+        assert!(named_workspace_only("DeleteSecret") && !named_workspace_only("DeleteSandbox"));
     }
 }
