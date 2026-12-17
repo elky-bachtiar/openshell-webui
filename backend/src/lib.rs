@@ -12,6 +12,7 @@ pub mod convert;
 pub mod error;
 pub mod exec;
 pub mod files;
+pub mod forward;
 pub mod gateway;
 pub mod http;
 pub mod local;
@@ -34,6 +35,7 @@ use crate::{
     about::Updates,
     audit::AuditLog,
     config::Config,
+    forward::Forwards,
     gateway::{Gateways, Registry},
     local::{docker::Docker, gateway_log::LogSource, host_dirs::HostDirs},
     models::ModelDiscovery,
@@ -66,13 +68,21 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
         updates: Updates::new((!config.no_update_check).then(|| about::LATEST_RELEASE_URL.to_owned())),
         host_dirs,
         models: ModelDiscovery::new(config.model_discovery_endpoint.clone()),
+        forwards: Forwards::new(forward::HEALTH_INTERVAL),
     });
     Ok((listener, state))
 }
 
 /// Serves until Ctrl+C or SIGTERM.
 pub async fn serve(listener: TcpListener, state: AppState) -> anyhow::Result<()> {
-    axum::serve(listener, http::router(state)).with_graceful_shutdown(shutdown()).await?;
+    let forwards = state.clone();
+    axum::serve(listener, http::router(state))
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            // Port forwards end with the WebUI.
+            forwards.forwards.shutdown().await;
+        })
+        .await?;
     Ok(())
 }
 

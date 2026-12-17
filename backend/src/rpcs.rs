@@ -197,4 +197,12 @@ mod tests {
         assert_eq!(lookup("ListSecrets"), None);
         assert!(named_workspace_only("DeleteSecret") && !named_workspace_only("DeleteSandbox"));
     }
+
+    #[test]
+    fn session_and_forward_methods_are_not_allowlisted() {
+        for name in ["ForwardTcp", "CreateSshSession", "RevokeSshSession", "Health"] {
+            assert!(reflect::method(name).is_ok(), "{name} must exist so this check is not vacuous");
+            assert_eq!(lookup(name), None, "{name} must never be in rpcs.rs");
+        }
+    }
 }

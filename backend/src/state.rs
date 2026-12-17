@@ -5,6 +5,7 @@ use std::{collections::HashSet, net::SocketAddr, ops::Deref, sync::Arc, time::Du
 use crate::{
     about::Updates,
     audit::AuditLog,
+    forward::Forwards,
     gateway::Gateways,
     local::{docker::Docker, gateway_log::LogSource, host_dirs::HostDirs},
     models::ModelDiscovery,
@@ -28,6 +29,8 @@ pub struct Inner {
     pub host_dirs: HostDirs,
     /// Model lookups for the Providers page (off without an allowlist).
     pub models: ModelDiscovery,
+    /// Port forwards to sandboxes.
+    pub forwards: Forwards,
 }
 
 #[derive(Clone)]

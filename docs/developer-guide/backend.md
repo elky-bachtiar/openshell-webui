@@ -26,6 +26,7 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/exec.rs` | Non-interactive exec over `ExecSandboxInteractive` with chunked stdin |
 | `src/sandbox_fs.rs` | Sandbox file operations on top of `exec` |
 | `src/files.rs` | `tail` of a local file |
+| `src/forward/` | Port forwarding: `mod.rs` targets, texts and limits; `conn.rs` one connection (`open_stream`, `relay`); `registry.rs` `Forwards` (listeners, health loop, stop, shutdown) |
 | `src/about.rs` | WebUI and CLI versions, cached latest-release check |
 | `src/gateway/registry.rs` | Reads the CLI gateway registry |
 | `src/gateway/client.rs` | Channel per gateway: mTLS, OIDC, plaintext; unary and server-streaming calls |
@@ -40,6 +41,7 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/http/terminal.rs` | WebSocket terminal |
 | `src/http/files.rs` | File browser routes |
 | `src/http/local.rs` | Local containers and gateway log routes |
+| `src/http/forwards.rs` | Port-forward routes |
 | `src/http/proto_json.rs` | `ProtoJson`, the redacting response type |
 | `src/http/assets.rs` | Embedded frontend and SPA fallback |
 
@@ -78,6 +80,9 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/audit?n=` | `calls.rs` | Last audit entries |
 | `GET /api/local/containers` | `local.rs` | Docker containers and stats |
 | `GET /api/local/gateway-log?n=` | `local.rs` | Local gateway log lines |
+| `GET /api/forwards` | `forwards.rs` | Every port forward, on all gateways |
+| `POST /api/gw/{gw}/sandboxes/{name}/forwards?workspace=` | `forwards.rs` | Start a forward. Body: the target (`{"kind":"tcp","target_port":8080,"target_host"?}`) plus optional `local_port`; audited as `ForwardStart` |
+| `DELETE /api/forwards/{id}` | `forwards.rs` | Stop a forward, or remove an ended one; audited as `ForwardStop` |
 
 Anything else under `/api/` is a JSON 404 from `assets.rs`.
 
@@ -120,6 +125,18 @@ The unit test `every_allowlisted_method_exists_and_is_unary` fails if you add a 
 If the request carries values a gateway error could echo (secret material, argv, environment), add the method to `SANITIZED` in `backend/src/sensitive.rs` in the same change that allowlists it. A method-specific text goes into `TEXTS`, an arm of `method_text` and `frontend/src/api/sanitized-errors.json`; `fixed_texts_match_the_shared_fixture` fails until both sides match. The frontend shows such errors with `safeErrorMessage` from `src/api/errors.ts`, never `err.message`.
 
 The workspace secret writes (`CreateSecret`, `UpdateSecret`, `DeleteSecret`) are listed there and have their own arm: `secretStale` (UpdateSecret and DeleteSecret only: reason `RESOURCE_VERSION_CONFLICT`, `Aborted`, or a `FailedPrecondition` about the resource version; CreateSecret carries no version, so its `Aborted` — creation interrupted by workspace cleanup — gets the generic `conflict` text), `secretInUse` (referenced by a provider refresh configuration) and `noStorage` (no credential storage), matched on the server; `namedOnly` is the 400 that `call` returns for `?workspace=*` (`rpcs::named_workspace_only`). `RevealSecret` and `SetSecretRefreshUse` are never allowlisted.
+
+## Forward targets (extension point)
+
+A port forward is a `127.0.0.1` listener; each accepted connection opens one `ForwardTcp` stream. `ForwardTcp` stays off `rpcs.rs`: the browser never calls it.
+
+- `forward::conn::open_stream` is the only caller of `forward_tcp`. It matches on `forward::Target`; a new target kind adds an arm there.
+- A new arm also adds an arm to `precheck`, which `Forwards::start` runs before binding the listener, and may set `Opened.gate`, an `InboundGate` that inspects every inbound chunk before it reaches the local socket.
+- `open_stream` may be dropped at any `.await` (stop and shutdown race it against the forward's token). Work that must run after the relay, such as revoking a session, is a guard parked in `ConnCtx.guards` right after the resource is acquired. Its `Drop` spawns the async part on `ConnCtx.tasks`, so `Forwards::shutdown` waits for it, at most 3 s.
+- A secret, such as a session token, lives only inside the arm. It is never stored in `Target` or `ForwardInfo`, logged, audited or put in an error. Errors are the fixed texts in `forward::texts`; `from_status` classifies a gateway status without keeping its message.
+- Replica routing (the CLI's `x-openshell-want-owner` / `x-openshell-replica` headers and one unrouted retry) is not implemented. The reflection `GetSandbox` call drops response metadata, so the owner is unknown; an unrouted retry would need a fresh outbound channel, but `open_stream` takes one; and the headers only matter behind a multi-replica edge proxy, which the WebUI's registry entries do not use. The seam is an optional replica field in `ConnCtx`, set by the health loop.
+
+Limits: 32 running forwards, 64 connections per forward, 256 in total, 8 concurrent stream openings per forward. Every await of a connection or health task is raced against the forward's cancellation token, so stop and shutdown never wait on a slow gateway.
 
 ## Tests
 

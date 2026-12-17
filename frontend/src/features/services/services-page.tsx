@@ -6,6 +6,7 @@ import { ExposeServiceDialog } from './expose-service-dialog'
 import { RoutesSection } from './routes-section'
 import { ServiceUrls } from './service-url'
 import { useDeleteService } from './use-delete-service'
+import { PortForwardsSection } from '@/features/forwards/port-forwards-section'
 import { useSandboxes, useServices } from '@/api/queries'
 import { columnsFor } from '@/components/common/columns'
 import { DataTable } from '@/components/common/data-table'
@@ -144,6 +145,7 @@ export default function ServicesPage() {
         }
       </QueryView>
       <RoutesSection gw={gw} ws={ws} />
+      <PortForwardsSection />
       <ExposeServiceDialog
         gw={gw}
         open={exposing}
