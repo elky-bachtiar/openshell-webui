@@ -4,7 +4,10 @@
 
 mod conn;
 mod registry;
+mod replica;
+mod ssh;
 
+pub(crate) use conn::InboundGate;
 pub use conn::{ConnCtx, ForwardError};
 pub use registry::Forwards;
 
@@ -60,6 +63,16 @@ pub mod texts {
     pub const NO_SUCH_FORWARD: &str = "no such port forward";
     pub const SHUT_DOWN: &str = "the WebUI is shutting down";
     pub const TOO_MANY_CONNECTIONS: &str = "too many connections; extra ones were closed";
+    pub const HOST_KEY_MISMATCH: &str = "the sandbox presented an SSH host key that does not match the fingerprint the gateway published; the connection was closed";
+    pub const NO_FINGERPRINT: &str = "this gateway publishes no SSH host key for the sandbox, so the WebUI cannot verify it; use `openshell sandbox connect` from the CLI";
+    pub const SESSION_DENIED: &str = "the gateway refused an SSH session for this sandbox";
+    pub const DIRECT_DENIED: &str = "the gateway refused direct SSH to this sandbox";
+    pub const SESSION_FAILED: &str = "could not open an SSH session to the sandbox";
+    pub const BAD_SESSION: &str = "the gateway returned an invalid SSH session";
+    pub const BAD_DIRECT_FLAG: &str = "the gateway sent an invalid direct SSH capability";
+    pub const REPLACED: &str = "the sandbox was replaced; close this SSH port and open a new one";
+    pub const HANDSHAKE_UNCHECKABLE: &str =
+        "the sandbox's SSH handshake could not be checked; the connection was closed";
 }
 
 fn default_host() -> String {
@@ -77,6 +90,8 @@ pub enum Target {
         #[serde(rename = "target_port")]
         port: u16,
     },
+    /// The sandbox's SSH server, as `openshell ssh-proxy` reaches it.
+    Ssh,
 }
 
 impl Target {
@@ -94,6 +109,7 @@ impl Target {
                 }
                 Ok(())
             }
+            Self::Ssh => Ok(()),
         }
     }
 
@@ -101,6 +117,7 @@ impl Target {
     pub fn service_id(&self, sandbox: &str) -> String {
         match self {
             Self::Tcp { host, port } => format!("webui-forward:{sandbox}:{host}:{port}"),
+            Self::Ssh => format!("webui-ssh:{sandbox}"),
         }
     }
 
@@ -108,6 +125,7 @@ impl Target {
     pub fn audit_label(&self) -> String {
         match self {
             Self::Tcp { host, port } => format!("tcp:{host}:{port}"),
+            Self::Ssh => "ssh".to_owned(),
         }
     }
 }

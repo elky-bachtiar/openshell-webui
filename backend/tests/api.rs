@@ -42,6 +42,9 @@ use openshell_webui::{
         },
     },
     reflect, rpcs,
+    ssh_host_key::testing::{
+        BANNER, FINGERPRINT_A, KEY_A, KEY_B, ed25519_blob, kex_reply, kexinit, newkeys, server_hello,
+    },
     state::{self, AppState, Inner},
     workspace::Workspace,
 };
@@ -56,6 +59,8 @@ const HOST: &str = "127.0.0.1:8787";
 const CSRF: &str = "test-csrf-token";
 /// A fake value the fake gateway echoes in errors; it must never reach the browser or the audit log.
 const SENTINEL: &str = "SENTINEL-not-a-real-secret-7";
+/// Like `SENTINEL`, echoed only by a failed `RevokeSshSession`.
+const REVOKE_SENTINEL: &str = "REVOKE-not-a-real-secret-8";
 
 /// A gateway that implements just enough methods for the tests and records
 /// the write requests it receives.
@@ -100,6 +105,11 @@ struct FakeGateway {
     hang_get_sandbox: Arc<AtomicBool>,
     /// Sandboxes a test marked as being deleted: `GetSandbox` reports `Deleting`.
     deleting: Arc<Mutex<HashSet<String>>>,
+    /// PR 13: every SSH session token issued, and every token revoked.
+    ssh_tokens: Arc<Mutex<Vec<String>>>,
+    ssh_revokes: Arc<Mutex<Vec<String>>>,
+    /// Holds back the `CreateSshSession` answer for `sb-slow`, after its token is issued.
+    create_gate: Arc<tokio::sync::Notify>,
 }
 
 type FrameStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<TcpForwardFrame, Status>> + Send>>;
@@ -190,16 +200,75 @@ impl OpenShell for FakeGateway {
         };
         let mut sb = sandbox(&name);
         sb.status = Some(SandboxStatus { phase: phase.into(), ..Default::default() });
-        Ok(Response::new(SandboxResponse { sandbox: Some(sb), ..Default::default() }))
+        // PR 13: an id and a host key; `sb-*` names vary the SSH metadata.
+        if let Some(meta) = sb.metadata.as_mut() {
+            meta.id = format!("id-{name}");
+        }
+        if name != "sb-nokey" {
+            sb.host_key_fingerprint = FINGERPRINT_A.into();
+        }
+        let mut res = Response::new(SandboxResponse { sandbox: Some(sb), ..Default::default() });
+        let md = res.metadata_mut();
+        match name.as_str() {
+            "sb-direct" | "sb-direct-denied" | "sb-wrongkey" | "sb-routed" => {
+                md.insert("x-openshell-direct-ssh", "1".parse().unwrap());
+            }
+            "sb-badflag" => {
+                md.insert("x-openshell-direct-ssh", "true".parse().unwrap());
+            }
+            _ => {}
+        }
+        if name == "sb-routed" {
+            md.insert("x-openshell-owner", "r1".parse().unwrap());
+        }
+        Ok(res)
     }
 
-    /// Only counts calls: the WebUI must never create an SSH session for a tcp forward.
+    /// Counts calls (the WebUI must never create an SSH session for a tcp
+    /// forward). PR 13: the `sb-*` session sandboxes get a recorded fake token.
     async fn create_ssh_session(
         &self,
-        _: tonic::Request<CreateSshSessionRequest>,
+        req: tonic::Request<CreateSshSessionRequest>,
     ) -> Result<Response<CreateSshSessionResponse>, Status> {
-        self.ssh_sessions.fetch_add(1, Ordering::SeqCst);
-        Err(Status::unimplemented("not in the fake"))
+        let n = self.ssh_sessions.fetch_add(1, Ordering::SeqCst);
+        let name = req.into_inner().sandbox;
+        let mut sandbox_id = format!("id-{name}");
+        let mut token = format!("SSHTOKEN-not-a-real-secret-{n}");
+        match name.as_str() {
+            "sb-ssh" | "sb-fwdfail" | "sb-hang" | "sb-slow" => {}
+            "sb-denied" => return Err(Status::permission_denied(SENTINEL)),
+            "sb-replaced" => sandbox_id = "id-other".into(),
+            "sb-badsession" => token = format!("bad token;{n}"),
+            "sb-revokefail" => token = format!("SSHTOKEN-not-a-real-secret-revokefail-{n}"),
+            _ => return Err(Status::unimplemented("not in the fake")),
+        }
+        self.ssh_tokens.lock().unwrap().push(token.clone());
+        if name == "sb-slow" {
+            self.create_gate.notified().await;
+        }
+        Ok(Response::new(CreateSshSessionResponse {
+            sandbox_id,
+            token,
+            gateway_scheme: "http".into(),
+            gateway_host: "127.0.0.1".into(),
+            gateway_port: 1,
+            host_key_fingerprint: FINGERPRINT_A.into(),
+            ..Default::default()
+        }))
+    }
+
+    /// Records the token; for a token of `sb-revokefail`, then fails with a
+    /// message that echoes it.
+    async fn revoke_ssh_session(
+        &self,
+        req: tonic::Request<RevokeSshSessionRequest>,
+    ) -> Result<Response<RevokeSshSessionResponse>, Status> {
+        let token = req.into_inner().token;
+        self.ssh_revokes.lock().unwrap().push(token.clone());
+        if token.contains("revokefail") {
+            return Err(Status::internal(format!("cannot revoke {token} {REVOKE_SENTINEL}")));
+        }
+        Ok(Response::new(RevokeSshSessionResponse { outcome: DeletionOutcome::Completed.into() }))
     }
 
     /// Records the init frame, then behaves by target port: 9000 old gateway,
@@ -211,6 +280,7 @@ impl OpenShell for FakeGateway {
         req: tonic::Request<tonic::Streaming<TcpForwardFrame>>,
     ) -> Result<Response<FrameStream>, Status> {
         use futures::StreamExt;
+        let routed = req.metadata().get("x-openshell-replica").is_some();
         let mut input = req.into_inner();
         let Some(Ok(TcpForwardFrame { payload: Some(tcp_forward_frame::Payload::Init(init)) })) = input.next().await
         else {
@@ -220,20 +290,56 @@ impl OpenShell for FakeGateway {
             Some(tcp_forward_init::Target::Tcp(t)) => t.port,
             _ => 0,
         };
+        let ssh = matches!(
+            init.target,
+            Some(tcp_forward_init::Target::Ssh(_) | tcp_forward_init::Target::DirectSshSandboxId(_))
+        );
+        let name = init.sandbox.clone();
+        let session = matches!(init.target, Some(tcp_forward_init::Target::Ssh(_)));
+        let token = init.authorization_token.clone();
         self.forward_inits.lock().unwrap().push(init);
-        match port {
-            9000 => return Err(Status::unauthenticated("authorization_token is required")),
-            9001 => return Err(Status::not_found(format!("sandbox {SENTINEL} not found"))),
-            9002 => return Err(Status::failed_precondition(SENTINEL)),
-            9003 => return Err(Status::unavailable(SENTINEL)),
-            9004 => std::future::pending::<()>().await,
-            _ => {}
+        if session {
+            let issued = self.ssh_tokens.lock().unwrap().contains(&token);
+            let revoked = self.ssh_revokes.lock().unwrap().contains(&token);
+            if !issued || revoked {
+                return Err(Status::unauthenticated("invalid session token"));
+            }
+            match name.as_str() {
+                "sb-fwdfail" => return Err(Status::internal(format!("bad token {token} {SENTINEL}"))),
+                "sb-hang" => std::future::pending::<()>().await,
+                _ => {}
+            }
+        }
+        // PR 13: an SSH target sends the server's handshake (in three frames), then echoes.
+        let mut prelude = Vec::new();
+        if ssh {
+            match name.as_str() {
+                "sb-direct-denied" => return Err(Status::permission_denied(SENTINEL)),
+                "sb-routed" if routed => return Err(Status::unavailable("")),
+                _ => {}
+            }
+            let key = if name == "sb-wrongkey" { KEY_B } else { KEY_A };
+            prelude = vec![[BANNER, &kexinit()].concat(), kex_reply(31, &ed25519_blob(key)), newkeys()];
+        } else {
+            match port {
+                9000 => return Err(Status::unauthenticated("authorization_token is required")),
+                9001 => return Err(Status::not_found(format!("sandbox {SENTINEL} not found"))),
+                9002 => return Err(Status::failed_precondition(SENTINEL)),
+                9003 => return Err(Status::unavailable(SENTINEL)),
+                9004 => std::future::pending::<()>().await,
+                _ => {}
+            }
         }
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         self.forward_streams.fetch_add(1, Ordering::SeqCst);
         let guard = StreamGuard(self.forward_streams.clone());
         tokio::spawn(async move {
             let _guard = guard;
+            for d in prelude {
+                if tx.send(Ok(TcpForwardFrame { payload: Some(tcp_forward_frame::Payload::Data(d)) })).await.is_err() {
+                    return;
+                }
+            }
             while let Some(Ok(frame)) = input.next().await {
                 if let Some(tcp_forward_frame::Payload::Data(d)) = frame.payload
                     && tx
@@ -2733,4 +2839,471 @@ async fn a_sandbox_being_deleted_ends_the_forward_as_gone() {
     h.fake.deleting.lock().unwrap().insert("sb".into());
     eventually(|| info(fw, &f.id).ended_at.is_some()).await;
     assert_eq!(info(fw, &f.id).last_error.as_deref(), Some(texts::SANDBOX_GONE));
+}
+
+// ---- PR 13: SSH ports ----
+
+fn ssh_req(sandbox: &str) -> StartForward {
+    StartForward {
+        gw: "fake".into(),
+        workspace: Workspace::Named("default".into()),
+        sandbox: sandbox.into(),
+        target: Target::Ssh,
+        local_port: 0,
+    }
+}
+
+fn ssh_path(sandbox: &str) -> String {
+    format!("/api/gw/fake/sandboxes/{sandbox}/forwards?workspace=default")
+}
+
+/// Reads exactly `n` bytes within 2 s.
+async fn read_n(sock: &mut tokio::net::TcpStream, n: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![0u8; n];
+    tokio::time::timeout(Duration::from_secs(2), sock.read_exact(&mut buf)).await.unwrap().unwrap();
+    buf
+}
+
+/// Reads until EOF within 2 s.
+async fn read_to_eof(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), sock.read_to_end(&mut got)).await.unwrap();
+    got
+}
+
+/// Connects to an SSH port and reads the (checked) server hello.
+async fn ssh_connect(addr: &str) -> tokio::net::TcpStream {
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let hello = server_hello(KEY_A);
+    assert_eq!(read_n(&mut sock, hello.len()).await, hello);
+    sock
+}
+
+fn ssh_inits(f: &FakeGateway, sandbox: &str) -> Vec<TcpForwardInit> {
+    f.forward_inits.lock().unwrap().iter().filter(|i| i.sandbox == sandbox).cloned().collect()
+}
+
+#[tokio::test]
+async fn ssh_forward_relays_after_the_host_key_is_checked() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post(&ssh_path("sb-direct"), json!({"kind":"ssh"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["target"], json!({"kind":"ssh"}));
+    let addr = body["local_addr"].as_str().unwrap().to_owned();
+    let mut sock = ssh_connect(&addr).await;
+    assert_eq!(echo(&mut sock, b"ping").await, b"ping");
+    let init = h.fake.forward_inits.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        init,
+        TcpForwardInit {
+            sandbox: "sb-direct".into(),
+            workspace: "default".into(),
+            service_id: "webui-ssh:sb-direct".into(),
+            target: Some(tcp_forward_init::Target::DirectSshSandboxId("id-sb-direct".into())),
+            authorization_token: String::new(),
+        }
+    );
+    let entry = &h.audit.tail(1)[0];
+    assert_eq!(entry["method"], "ForwardStart");
+    let port = addr.rsplit(':').next().unwrap();
+    assert_eq!(entry["target"], json!({"sandbox":"sb-direct","target":"ssh","local_port":port}));
+}
+
+#[tokio::test]
+async fn a_denied_direct_connection_is_not_retried_with_a_session() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), ssh_req("sb-direct-denied")).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually(|| info(fw, &f.id).last_error.as_deref() == Some(texts::DIRECT_DENIED)).await;
+    assert!(info(fw, &f.id).ended_at.is_none());
+    assert_eq!(ssh_inits(&h.fake, "sb-direct-denied").len(), 1);
+    assert_eq!(h.fake.ssh_sessions.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_wrong_host_key_never_reaches_the_client() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), ssh_req("sb-wrongkey")).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert_eq!(read_to_eof(&mut sock).await, [BANNER, &kexinit()].concat());
+    eventually(|| info(fw, &f.id).last_error.as_deref() == Some(texts::HOST_KEY_MISMATCH)).await;
+}
+
+#[tokio::test]
+async fn an_invalid_direct_flag_is_refused() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post(&ssh_path("sb-badflag"), json!({"kind":"ssh"}))).await;
+    assert_eq!((status, body), (StatusCode::BAD_REQUEST, json!({"error": texts::BAD_DIRECT_FLAG})));
+    assert!(h.state.forwards.list().is_empty());
+}
+
+#[tokio::test]
+async fn an_ssh_port_needs_a_published_fingerprint() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post(&ssh_path("sb-nokey"), json!({"kind":"ssh"}))).await;
+    assert_eq!((status, body), (StatusCode::BAD_REQUEST, json!({"error": texts::NO_FINGERPRINT})));
+    assert!(h.state.forwards.list().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_routed_open_is_retried_once_unrouted_without_losing_bytes() {
+    use tokio::io::AsyncWriteExt;
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), ssh_req("sb-routed")).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    // Written before the stream is open: the retry must still carry it.
+    sock.write_all(b"ping").await.unwrap();
+    let hello = server_hello(KEY_A);
+    assert_eq!(read_n(&mut sock, hello.len()).await, hello);
+    assert_eq!(read_n(&mut sock, 4).await, b"ping");
+    assert_eq!(ssh_inits(&h.fake, "sb-routed").len(), 2, "one routed attempt, one unrouted retry");
+}
+
+#[tokio::test]
+async fn ssh_ports_are_refused_in_read_only_mode() {
+    let h = harness(true).await;
+    let (status, _) = send(&h.app, post(&ssh_path("sb-direct"), json!({"kind":"ssh"}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(h.state.forwards.list().is_empty());
+}
+
+#[tokio::test]
+async fn ssh_ports_share_the_forward_limit() {
+    let h = harness(false).await;
+    for _ in 0..32 {
+        h.state.forwards.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    }
+    let (status, body) = send(&h.app, post(&ssh_path("sb-direct"), json!({"kind":"ssh"}))).await;
+    assert_eq!((status, body), (StatusCode::TOO_MANY_REQUESTS, json!({"error": texts::LIMIT})));
+}
+
+#[tokio::test]
+async fn ssh_forward_ends_when_the_sandbox_stops() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), ssh_req("sb-direct")).await.unwrap();
+    let mut sock = ssh_connect(&f.local_addr).await;
+    h.fake.deleted.lock().unwrap().insert("sb-direct".into());
+    eventually(|| info(fw, &f.id).ended_at.is_some()).await;
+    assert_eq!(info(fw, &f.id).last_error.as_deref(), Some(texts::SANDBOX_GONE));
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually_refused(&f.local_addr).await;
+}
+
+#[tokio::test]
+async fn shutdown_closes_ssh_ports() {
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), ssh_req("sb-direct")).await.unwrap();
+    let mut sock = ssh_connect(&f.local_addr).await;
+    h.state.forwards.shutdown().await;
+    assert!(refused(&f.local_addr).await);
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+}
+
+/// Every issued token was revoked exactly once, and nothing else was revoked.
+fn assert_revoked_once_each(f: &FakeGateway) {
+    let mut tokens = f.ssh_tokens.lock().unwrap().clone();
+    let mut revokes = f.ssh_revokes.lock().unwrap().clone();
+    tokens.sort();
+    revokes.sort();
+    let distinct: HashSet<&String> = revokes.iter().collect();
+    assert_eq!(distinct.len(), revokes.len(), "a token was revoked twice: {revokes:?}");
+    assert_eq!(tokens, revokes);
+}
+
+fn revoked_once_each(f: &FakeGateway) -> bool {
+    let mut tokens = f.ssh_tokens.lock().unwrap().clone();
+    let mut revokes = f.ssh_revokes.lock().unwrap().clone();
+    tokens.sort();
+    revokes.sort();
+    tokens == revokes
+}
+
+fn session_inits(f: &FakeGateway, sandbox: &str) -> Vec<TcpForwardInit> {
+    ssh_inits(f, sandbox).into_iter().filter(|i| matches!(i.target, Some(tcp_forward_init::Target::Ssh(_)))).collect()
+}
+
+#[tokio::test]
+async fn session_tokens_are_used_once_and_revoked_right_after_the_open() {
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), ssh_req("sb-ssh")).await.unwrap();
+    let mut sock = ssh_connect(&f.local_addr).await;
+    assert_eq!(h.fake.ssh_revokes.lock().unwrap().len(), 1, "revoked before the relay starts");
+    assert_eq!(echo(&mut sock, b"ping").await, b"ping");
+    let inits = session_inits(&h.fake, "sb-ssh");
+    assert_eq!(inits.len(), 1);
+    assert!(inits[0].authorization_token.starts_with("SSHTOKEN-"));
+    assert_eq!(inits[0].service_id, "webui-ssh:sb-ssh");
+    assert_eq!(inits[0].target, Some(tcp_forward_init::Target::Ssh(SshRelayTarget {})));
+    assert_revoked_once_each(&h.fake);
+}
+
+#[tokio::test]
+async fn a_failed_forward_after_create_still_revokes() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), ssh_req("sb-fwdfail")).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually(|| info(fw, &f.id).last_error.as_deref() == Some(texts::CONNECTION_FAILED)).await;
+    assert_eq!(h.fake.ssh_tokens.lock().unwrap().len(), 1);
+    eventually(|| revoked_once_each(&h.fake)).await;
+    assert_revoked_once_each(&h.fake);
+}
+
+#[tokio::test]
+async fn a_denied_session_sets_a_fixed_error_and_keeps_listening() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), ssh_req("sb-denied")).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually(|| info(fw, &f.id).last_error.as_deref() == Some(texts::SESSION_DENIED)).await;
+    assert!(info(fw, &f.id).ended_at.is_none());
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually(|| h.fake.ssh_sessions.load(Ordering::SeqCst) == 2).await;
+    assert!(h.fake.ssh_revokes.lock().unwrap().is_empty());
+    assert!(ssh_inits(&h.fake, "sb-denied").is_empty());
+}
+
+#[tokio::test]
+async fn an_invalid_session_response_is_revoked_and_refused() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), ssh_req("sb-badsession")).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually(|| info(fw, &f.id).last_error.as_deref() == Some(texts::BAD_SESSION)).await;
+    eventually(|| *h.fake.ssh_revokes.lock().unwrap() == ["bad token;0"]).await;
+    assert_revoked_once_each(&h.fake);
+    assert!(ssh_inits(&h.fake, "sb-badsession").is_empty());
+}
+
+#[tokio::test]
+async fn a_replaced_sandbox_is_revoked_and_refused() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), ssh_req("sb-replaced")).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually(|| info(fw, &f.id).last_error.as_deref() == Some(texts::REPLACED)).await;
+    eventually(|| h.fake.ssh_revokes.lock().unwrap().len() == 1).await;
+    assert_revoked_once_each(&h.fake);
+    assert!(ssh_inits(&h.fake, "sb-replaced").is_empty());
+}
+
+#[tokio::test]
+async fn an_immediate_disconnect_still_revokes() {
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), ssh_req("sb-ssh")).await.unwrap();
+    drop(tokio::net::TcpStream::connect(&f.local_addr).await.unwrap());
+    eventually(|| h.fake.ssh_tokens.lock().unwrap().len() == 1 && h.fake.ssh_revokes.lock().unwrap().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_revoked_once_each(&h.fake);
+}
+
+/// Starts an `sb-hang` SSH port and connects until its stream open is in
+/// flight, after `CreateSshSession` returned.
+async fn hung_mid_handshake(h: &Harness) -> (String, tokio::net::TcpStream) {
+    let (status, body) = send(&h.app, post(&ssh_path("sb-hang"), json!({"kind":"ssh"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sock = tokio::net::TcpStream::connect(body["local_addr"].as_str().unwrap()).await.unwrap();
+    eventually(|| !session_inits(&h.fake, "sb-hang").is_empty()).await;
+    assert!(h.fake.ssh_revokes.lock().unwrap().is_empty(), "still open: not revoked yet");
+    (body["id"].as_str().unwrap().to_owned(), sock)
+}
+
+/// Cancelled after the token was delivered, before the stream is established.
+#[tokio::test]
+async fn cancellation_mid_handshake_revokes_exactly_once() {
+    let h = harness(false).await;
+    let (id, mut sock) = hung_mid_handshake(&h).await;
+    assert_eq!(send(&h.app, delete(&format!("/api/forwards/{id}"))).await.0, StatusCode::OK);
+    assert!(read_to_eof(&mut sock).await.is_empty(), "nothing was relayed");
+    eventually(|| h.fake.ssh_revokes.lock().unwrap().len() == 1).await;
+    // Waits for all tracked cleanup, so a second revoke would be recorded by now.
+    h.state.forwards.shutdown().await;
+    assert_eq!(h.fake.ssh_revokes.lock().unwrap().len(), 1);
+    assert_revoked_once_each(&h.fake);
+}
+
+#[tokio::test]
+async fn shutdown_mid_handshake_revokes_exactly_once() {
+    let h = harness(false).await;
+    let (_id, _sock) = hung_mid_handshake(&h).await;
+    h.state.forwards.shutdown().await;
+    assert_eq!(h.fake.ssh_revokes.lock().unwrap().len(), 1, "shutdown waits for the revoke");
+    assert_revoked_once_each(&h.fake);
+}
+
+/// Cancelled before the `CreateSshSession` answer is delivered. The gateway has
+/// issued a token that the WebUI never learned, so nothing can be revoked: a
+/// documented limitation, with the gateway's session TTL as the backstop.
+/// `cancellation_mid_handshake_revokes_exactly_once` covers the next stage.
+#[tokio::test]
+async fn a_cancel_before_the_session_answer_opens_no_stream_and_revokes_nothing() {
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), ssh_req("sb-slow")).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    eventually(|| h.fake.ssh_tokens.lock().unwrap().len() == 1).await;
+    h.state.forwards.stop(&f.id).unwrap();
+    // The socket closes only after the call was dropped; then the answer comes too late.
+    assert!(read_to_eof(&mut sock).await.is_empty(), "nothing was relayed");
+    h.fake.create_gate.notify_one();
+    // Waits for the connection task and any tracked revoke.
+    h.state.forwards.shutdown().await;
+    assert!(ssh_inits(&h.fake, "sb-slow").is_empty(), "no stream was opened");
+    assert_eq!(h.fake.ssh_tokens.lock().unwrap().len(), 1);
+    assert!(h.fake.ssh_revokes.lock().unwrap().is_empty(), "the WebUI never learned the token");
+}
+
+#[tokio::test]
+async fn rapid_connections_never_share_a_token() {
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), ssh_req("sb-ssh")).await.unwrap();
+    let conns: Vec<_> = (0..20)
+        .map(|_| {
+            let addr = f.local_addr.clone();
+            tokio::spawn(async move { ssh_connect(&addr).await })
+        })
+        .collect();
+    let mut socks = Vec::new();
+    for c in conns {
+        socks.push(c.await.unwrap());
+    }
+    let tokens: HashSet<String> = session_inits(&h.fake, "sb-ssh").into_iter().map(|i| i.authorization_token).collect();
+    assert_eq!(tokens.len(), 20);
+    assert_revoked_once_each(&h.fake);
+    drop(socks);
+}
+
+#[tokio::test]
+async fn the_direct_path_never_creates_a_session() {
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), ssh_req("sb-direct")).await.unwrap();
+    let mut sock = ssh_connect(&f.local_addr).await;
+    assert_eq!(echo(&mut sock, b"ping").await, b"ping");
+    assert_eq!(h.fake.ssh_sessions.load(Ordering::SeqCst), 0);
+    assert!(h.fake.ssh_tokens.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_call_endpoint_refuses_the_ssh_handoff_rpcs() {
+    let h = harness(false).await;
+    for name in ["CreateSshSession", "RevokeSshSession", "ForwardTcp"] {
+        let (status, body) = send(&h.app, post(&format!("/api/gw/fake/call/{name}"), json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{name}");
+        assert!(body["error"].as_str().unwrap().contains("method not available in the WebUI"), "{name}: {body}");
+    }
+    assert_eq!(h.fake.ssh_sessions.load(Ordering::SeqCst), 0);
+    assert!(h.fake.ssh_revokes.lock().unwrap().is_empty());
+    assert!(h.fake.forward_inits.lock().unwrap().is_empty());
+    assert!(h.audit.tail(1).is_empty());
+}
+
+thread_local! {
+    /// Where this thread's log events go while a test captures them.
+    static CAPTURE: std::cell::RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Writes a log line into the calling thread's capture buffer, if any.
+struct ThreadCapture;
+
+impl std::io::Write for ThreadCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        CAPTURE.with(|c| {
+            if let Some(out) = c.borrow().as_ref() {
+                out.lock().unwrap().extend_from_slice(buf);
+            }
+        });
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Captures every log event (any level) emitted on this thread from now on.
+/// One global subscriber records only on threads that opted in: a scoped
+/// `set_default` misses events when other test threads race the callsite
+/// cache. With a `current_thread` runtime every task of the test runs here.
+fn capture_logs_on_this_thread() -> Arc<Mutex<Vec<u8>>> {
+    use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        // Dynamic: `filter_fn` would cache its first answer per callsite, for every thread.
+        let capturing = tracing_subscriber::filter::DynFilterFn::new(|_, _| CAPTURE.with(|c| c.borrow().is_some()))
+            .with_callsite_filter(|_| tracing::subscriber::Interest::sometimes());
+        let layer =
+            tracing_subscriber::fmt::layer().with_ansi(false).with_writer(|| ThreadCapture).with_filter(capturing);
+        tracing_subscriber::registry().with(layer).try_init().expect("no other global subscriber in tests");
+    });
+    let out = Arc::new(Mutex::new(Vec::new()));
+    CAPTURE.with(|c| *c.borrow_mut() = Some(Arc::clone(&out)));
+    out
+}
+
+/// Sends a request and returns the raw body text.
+async fn send_text(app: &Router, req: Request<Body>) -> (StatusCode, String) {
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn session_tokens_never_reach_responses_logs_or_the_audit_log() {
+    let log = capture_logs_on_this_thread();
+
+    let h = harness(false).await;
+    let mut bodies = String::new();
+    let mut ids = Vec::new();
+    for sb in ["sb-ssh", "sb-denied", "sb-fwdfail", "sb-badsession", "sb-revokefail"] {
+        let (status, text) = send_text(&h.app, post(&ssh_path(sb), json!({"kind":"ssh"}))).await;
+        assert_eq!(status, StatusCode::OK, "{sb}: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        bodies.push_str(&text);
+        ids.push(v["id"].as_str().unwrap().to_owned());
+        let addr = v["local_addr"].as_str().unwrap().to_owned();
+        for _ in 0..3 {
+            // A failed revoke does not end the connection.
+            if matches!(sb, "sb-ssh" | "sb-revokefail") {
+                let mut sock = ssh_connect(&addr).await;
+                assert_eq!(echo(&mut sock, b"ping").await, b"ping");
+            } else {
+                let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+                assert!(reads_eof(&mut sock, Duration::from_secs(2)).await, "{sb}");
+            }
+        }
+    }
+    eventually(|| h.fake.ssh_tokens.lock().unwrap().len() == 12 && revoked_once_each(&h.fake)).await;
+    let (_, text) = send_text(&h.app, get("/api/forwards")).await;
+    bodies.push_str(&text);
+    for id in &ids {
+        let (status, text) = send_text(&h.app, delete(&format!("/api/forwards/{id}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        bodies.push_str(&text);
+    }
+    h.state.forwards.shutdown().await;
+
+    CAPTURE.with(|c| c.borrow_mut().take());
+    let log = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    let audit = std::fs::read_to_string(h.audit.path()).unwrap();
+    assert!(!log.is_empty(), "nothing was logged: the capture is not working");
+    assert!(log.contains("TRACE"), "trace events were not captured");
+    assert!(!h.fake.ssh_tokens.lock().unwrap().is_empty(), "no tokens were issued");
+    assert_eq!(log.matches("could not revoke an SSH session token").count(), 3, "each failed revoke is warned about");
+    for needle in ["SSHTOKEN-", "bad token;", SENTINEL, REVOKE_SENTINEL] {
+        assert!(!bodies.contains(needle), "an HTTP body contains {needle}");
+        assert!(!audit.contains(needle), "the audit log contains {needle}");
+        assert!(!log.contains(needle), "the log contains {needle}");
+    }
+    assert_revoked_once_each(&h.fake);
 }
