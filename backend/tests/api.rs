@@ -84,6 +84,8 @@ struct FakeGateway {
     secret_updates: Arc<Mutex<Vec<UpdateSecretRequest>>>,
     secret_deletes: Arc<Mutex<Vec<DeleteSecretRequest>>>,
     refresh_configs: Arc<Mutex<Vec<ConfigureProviderRefreshRequest>>>,
+    /// The `workspace_scope` of every `ServiceDiscovery` request.
+    route_scopes: Arc<Mutex<Vec<Option<WorkspaceSelector>>>>,
 }
 
 fn secret(name: &str) -> Secret {
@@ -440,18 +442,76 @@ impl SandboxUpdates for FakeGateway {
 
 type RouteStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<WatchServiceRoutesResponse, Status>> + Send>>;
 
-/// The only fake of the `ServiceDiscovery` service; `get_service_route_snapshot`
-/// keeps its default `UNIMPLEMENTED` stub.
+/// A route as the fake gateway reports it; an empty `name` is the unnamed service.
+fn route(workspace: &str, name: &str) -> DiscoveredServiceRoute {
+    let host = if name.is_empty() { "sb" } else { name };
+    DiscoveredServiceRoute {
+        workspace: workspace.into(),
+        sandbox: "sb".into(),
+        name: name.into(),
+        hostname: format!("{host}.apps.test"),
+        endpoint: Some(ServiceRouteEndpoint { host: "10.0.0.5".into(), port: 8443 }),
+        installation_version: "i1".into(),
+        declaration_revision: 3,
+        expires_at: Some(prost_types::Timestamp { seconds: 4_102_444_800, nanos: 0 }),
+    }
+}
+
+fn route_snapshot(revision: &str, routes: Vec<DiscoveredServiceRoute>) -> ServiceRouteSnapshot {
+    ServiceRouteSnapshot { routes, revision: revision.into() }
+}
+
+impl FakeGateway {
+    /// Records the request's scope and returns its workspace name (`default`
+    /// for all workspaces), or the fixture's error for that workspace.
+    fn route_scope(&self, scope: Option<WorkspaceSelector>) -> Result<String, Status> {
+        let ws = match scope.as_ref().and_then(|s| s.selection.as_ref()) {
+            Some(workspace_selector::Selection::Workspace(name)) => name.clone(),
+            _ => "default".into(),
+        };
+        self.route_scopes.lock().unwrap().push(scope);
+        match ws.as_str() {
+            "legacy" => Err(Status::unimplemented("")),
+            "denied" => Err(Status::permission_denied("detail-not-for-browser-1")),
+            "disabled" => {
+                Err(Status::failed_precondition("service discovery requires the supervisor app listener to be enabled"))
+            }
+            "conflicted" => Err(status_with_reason(
+                tonic::Code::Aborted,
+                "detail-not-for-browser-2",
+                "RESOURCE_VERSION_CONFLICT",
+                "openshell.nvidia.com",
+            )),
+            _ => Ok(ws),
+        }
+    }
+}
+
+/// The only fake of the `ServiceDiscovery` service, with fixtures by workspace.
 #[tonic::async_trait]
 impl ServiceDiscovery for FakeGateway {
+    async fn get_service_route_snapshot(
+        &self,
+        req: tonic::Request<GetServiceRouteSnapshotRequest>,
+    ) -> Result<Response<GetServiceRouteSnapshotResponse>, Status> {
+        let ws = self.route_scope(req.into_inner().workspace_scope)?;
+        let snapshot = route_snapshot("r1", vec![route(&ws, "web"), route(&ws, "")]);
+        Ok(Response::new(GetServiceRouteSnapshotResponse { snapshot: Some(snapshot) }))
+    }
+
     async fn watch_service_routes(
         &self,
-        _: tonic::Request<WatchServiceRoutesRequest>,
+        req: tonic::Request<WatchServiceRoutesRequest>,
     ) -> Result<Response<RouteStream>, Status> {
-        let snapshot = |rev: &str| WatchServiceRoutesResponse {
-            snapshot: Some(ServiceRouteSnapshot { revision: rev.into(), ..Default::default() }),
+        let ws = self.route_scope(req.into_inner().workspace_scope)?;
+        let event = |s: ServiceRouteSnapshot| Ok(WatchServiceRoutesResponse { snapshot: Some(s) });
+        let r1 = event(route_snapshot("r1", vec![route(&ws, "web"), route(&ws, "")]));
+        let events = if ws == "broken" {
+            vec![r1, Err(Status::unavailable("detail-not-for-browser-3"))]
+        } else {
+            vec![r1, event(route_snapshot("r2", vec![route(&ws, "web")]))]
         };
-        Ok(Response::new(Box::pin(futures::stream::iter([Ok(snapshot("r1")), Ok(snapshot("r2"))]))))
+        Ok(Response::new(Box::pin(futures::stream::iter(events))))
     }
 }
 
@@ -621,6 +681,7 @@ async fn platform_scope_drops_the_workspace_for_profile_methods_only() {
         send(&h.app, post("/api/gw/fake/call/DeleteProviderProfile?scope=nope", json!({"id": "x"}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(h.fake.deletes.lock().unwrap().is_empty());
+    assert!(h.fake.route_scopes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -692,6 +753,8 @@ async fn invalid_requests_are_rejected_before_the_gateway() {
         (get("/api/gw/missing/health"), StatusCode::NOT_FOUND),
         (get("/api/gw/fake/sandboxes/bad%20name"), StatusCode::BAD_REQUEST),
         (get("/api/gw/fake/sandboxes/x/logs?level=loud"), StatusCode::BAD_REQUEST),
+        (get("/api/gw/fake/service-routes?workspace=bad%20name"), StatusCode::BAD_REQUEST),
+        (get("/api/gw/fake/service-routes/watch?workspace=bad%20name"), StatusCode::BAD_REQUEST),
         (get("/api/nope"), StatusCode::NOT_FOUND),
     ];
     for (req, want) in cases {
@@ -1769,4 +1832,166 @@ async fn lifecycle_writes_are_refused_in_read_only_mode() {
     assert!(h.fake.suspends.lock().unwrap().is_empty());
     assert!(h.fake.resumes.lock().unwrap().is_empty());
     assert!(h.fake.updates.lock().unwrap().is_empty());
+}
+
+fn named(ws: &str) -> Option<WorkspaceSelector> {
+    Some(WorkspaceSelector { selection: Some(workspace_selector::Selection::Workspace(ws.into())) })
+}
+
+fn all_workspaces() -> Option<WorkspaceSelector> {
+    Some(WorkspaceSelector {
+        selection: Some(workspace_selector::Selection::AllWorkspaces(
+            openshell_webui::proto::openshell::datamodel::v1::AllWorkspaces {},
+        )),
+    })
+}
+
+#[tokio::test]
+async fn service_route_snapshot_is_scoped_and_uses_proto_names() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, get("/api/gw/fake/service-routes?workspace=team")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["snapshot"]["revision"], "r1");
+    let routes = body["snapshot"]["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 2);
+    assert_eq!(
+        routes[0],
+        json!({"workspace":"team","sandbox":"sb","name":"web","hostname":"web.apps.test",
+            "endpoint":{"host":"10.0.0.5","port":8443},"installation_version":"i1","declaration_revision":"3",
+            "expires_at":"2100-01-01T00:00:00Z"})
+    );
+    assert_eq!(h.fake.route_scopes.lock().unwrap().pop().unwrap(), named("team"));
+
+    assert_eq!(send(&h.app, get("/api/gw/fake/service-routes")).await.0, StatusCode::OK);
+    assert_eq!(h.fake.route_scopes.lock().unwrap().pop().unwrap(), named("default"));
+
+    assert_eq!(send(&h.app, get("/api/gw/fake/service-routes?workspace=*")).await.0, StatusCode::OK);
+    assert_eq!(h.fake.route_scopes.lock().unwrap().pop().unwrap(), all_workspaces());
+}
+
+#[tokio::test]
+async fn service_route_snapshot_errors_are_fixed_text_with_code_and_reason() {
+    let h = harness(false).await;
+    let cases = [
+        (
+            "legacy",
+            StatusCode::NOT_IMPLEMENTED,
+            json!({"error":"not supported by this gateway","code":"Unimplemented"}),
+        ),
+        ("denied", StatusCode::FORBIDDEN, json!({"error":"permission denied","code":"PermissionDenied"})),
+        (
+            "disabled",
+            StatusCode::BAD_REQUEST,
+            json!({"error":"gateway refused the request in its current state","code":"FailedPrecondition"}),
+        ),
+        (
+            "conflicted",
+            StatusCode::CONFLICT,
+            json!({"error":"the resource changed since it was read","code":"Aborted","reason":"RESOURCE_VERSION_CONFLICT"}),
+        ),
+    ];
+    for (ws, want_status, want_body) in cases {
+        let res = h.app.clone().oneshot(get(&format!("/api/gw/fake/service-routes?workspace={ws}"))).await.unwrap();
+        assert_eq!(res.status(), want_status, "{ws}");
+        let raw = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), want_body, "{ws}");
+        assert!(!raw.contains("detail-not-for-browser") && !raw.contains("supervisor app listener"), "{raw}");
+    }
+}
+
+/// Reads an SSE response: status, raw body, and the frames as
+/// `(event name or "", parsed data)`, skipping comments.
+async fn sse(app: &Router, path: &str) -> (StatusCode, String, String, Vec<(String, Value)>) {
+    let res = app.clone().oneshot(get(path)).await.unwrap();
+    let status = res.status();
+    let content_type = res.headers().get("content-type").map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default();
+    let bytes = tokio::time::timeout(Duration::from_secs(5), res.into_body().collect())
+        .await
+        .expect("the stream ended")
+        .unwrap()
+        .to_bytes();
+    let raw = String::from_utf8(bytes.to_vec()).unwrap();
+    let mut frames = vec![];
+    for block in raw.split("\n\n").filter(|b| !b.trim().is_empty()) {
+        let (mut event, mut data, mut any) = (String::new(), String::new(), false);
+        for line in block.lines() {
+            if let Some(v) = line.strip_prefix("event:") {
+                event = v.trim().to_owned();
+                any = true;
+            } else if let Some(v) = line.strip_prefix("data:") {
+                data.push_str(v.strip_prefix(' ').unwrap_or(v));
+                any = true;
+            }
+        }
+        if any {
+            frames.push((event, serde_json::from_str(&data).unwrap_or(Value::Null)));
+        }
+    }
+    (status, content_type, raw, frames)
+}
+
+fn route_json(ws: &str, name: &str) -> Value {
+    let host = if name.is_empty() { "sb" } else { name };
+    json!({"workspace": ws, "sandbox": "sb", "name": name, "hostname": format!("{host}.apps.test"),
+        "endpoint": {"host": "10.0.0.5", "port": 8443}, "installation_version": "i1",
+        "declaration_revision": "3", "expires_at": "2100-01-01T00:00:00Z"})
+}
+
+#[tokio::test]
+async fn service_route_watch_streams_full_snapshots_then_end() {
+    let h = harness(false).await;
+    let (status, content_type, _, frames) = sse(&h.app, "/api/gw/fake/service-routes/watch?workspace=team").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(content_type.starts_with("text/event-stream"), "{content_type}");
+    assert_eq!(frames.len(), 3, "{frames:?}");
+    let mut unnamed = route_json("team", "");
+    unnamed.as_object_mut().unwrap().remove("name");
+    assert_eq!(
+        frames[0],
+        (String::new(), json!({"snapshot": {"revision": "r1", "routes": [route_json("team", "web"), unnamed]}}))
+    );
+    assert_eq!(frames[1].1["snapshot"]["revision"], "r2");
+    assert_eq!(frames[1].1["snapshot"]["routes"].as_array().unwrap().len(), 1);
+    assert_eq!(frames[1].1["snapshot"]["routes"][0]["name"], "web");
+    assert_eq!(frames[2], ("end".to_owned(), json!({})));
+    assert_eq!(h.fake.route_scopes.lock().unwrap().pop().unwrap(), named("team"));
+}
+
+#[tokio::test]
+async fn service_route_watch_reports_mid_stream_errors_by_code_only() {
+    let h = harness(false).await;
+    let (status, _, raw, frames) = sse(&h.app, "/api/gw/fake/service-routes/watch?workspace=broken").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!(frames[0].0, "");
+    assert_eq!(frames[0].1["snapshot"]["revision"], "r1");
+    assert_eq!(frames[1], ("error".to_owned(), json!({"code": "Unavailable"})));
+    assert!(!raw.contains("detail-not-for-browser-3"), "{raw}");
+}
+
+#[tokio::test]
+async fn service_route_watch_reports_open_failures_as_events() {
+    let h = harness(false).await;
+    let cases = [
+        ("legacy", json!({"code": "Unimplemented"})),
+        ("denied", json!({"code": "PermissionDenied"})),
+        ("disabled", json!({"code": "FailedPrecondition"})),
+        ("conflicted", json!({"code": "Aborted", "reason": "RESOURCE_VERSION_CONFLICT"})),
+    ];
+    for (ws, data) in cases {
+        let (status, content_type, raw, frames) =
+            sse(&h.app, &format!("/api/gw/fake/service-routes/watch?workspace={ws}")).await;
+        assert_eq!(status, StatusCode::OK, "{ws}");
+        assert!(content_type.starts_with("text/event-stream"), "{ws}: {content_type}");
+        assert_eq!(frames, vec![("error".to_owned(), data)], "{ws}");
+        assert!(!raw.contains("detail-not-for-browser") && !raw.contains("supervisor app listener"), "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn sandbox_watch_still_returns_http_errors_when_open_fails() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, get("/api/gw/fake/sandboxes/sb/watch?status=1")).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(body["code"], "Unimplemented");
 }

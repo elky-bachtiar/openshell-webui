@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll } from 'vitest'
 
 import { resetAttempts } from '@/features/sandboxes/edit/attempt-store'
 import { resetUnsupported } from '@/lib/unsupported'
+import { FakeEventSource } from './event-source'
 import { resetServer, server } from './server'
 
 // jsdom lacks these browser APIs.
@@ -26,6 +27,7 @@ globalThis.ResizeObserver ??= class {
   disconnect() {}
 }
 Element.prototype.scrollIntoView ??= () => {}
+globalThis.EventSource ??= FakeEventSource as unknown as typeof EventSource
 
 // Node's fetch needs absolute URLs; the app calls relative /api paths.
 const nodeFetch = globalThis.fetch
@@ -39,5 +41,6 @@ afterEach(() => {
   resetUnsupported()
   resetAttempts()
   localStorage.clear()
+  FakeEventSource.reset()
 })
 afterAll(() => server.close())

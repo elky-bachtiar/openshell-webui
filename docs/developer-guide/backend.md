@@ -61,6 +61,8 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/gw/{gw}/{sandboxes,providers,profiles,services,templates}` | `reads.rs` | Paginated lists, workspace-scoped |
 | `GET /api/gw/{gw}/secrets?workspace=` | `reads.rs` | `ListSecrets` (all pages); one named workspace only, `*` is a 400 `pick one workspace: secrets are per workspace` |
 | `GET /api/gw/{gw}/secrets/{name}?workspace=` | `reads.rs` | `GetSecret`; one named workspace only |
+| `GET /api/gw/{gw}/service-routes` | `reads.rs` | `GetServiceRouteSnapshot`, workspace-scoped; gateway errors carry a fixed text |
+| `GET /api/gw/{gw}/service-routes/watch` | `watch.rs` | SSE over `WatchServiceRoutes` |
 | `GET /api/gw/{gw}/sandboxes/{name}` | `reads.rs` | `GetSandbox` |
 | `GET /api/gw/{gw}/sandboxes/{name}/policy` | `reads.rs` | `GetSandboxPolicyStatus` |
 | `GET /api/gw/{gw}/sandboxes/{name}/effective-policy` | `reads.rs` | Policy fields of `GetSandboxConfig` |

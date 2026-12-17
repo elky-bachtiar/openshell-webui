@@ -17,6 +17,7 @@ use crate::{
     error::{ApiError, ApiResult},
     gateway::Gateway,
     models::ProviderModelsResult,
+    sensitive,
     state::AppState,
     validate,
     workspace::Workspace,
@@ -37,6 +38,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/gw/{gw}/templates", list("ListSandboxTemplates", "templates", true))
         .route("/api/gw/{gw}/secrets", named_list("ListSecrets", "secrets"))
         .route("/api/gw/{gw}/secrets/{name}", named_get("GetSecret"))
+        .route("/api/gw/{gw}/service-routes", scoped("GetServiceRouteSnapshot"))
         .route("/api/gw/{gw}/sandboxes/{name}", sandbox_get("GetSandbox", "name"))
         .route("/api/gw/{gw}/sandboxes/{name}/policy", sandbox_get("GetSandboxPolicyStatus", "sandbox"))
         .route("/api/gw/{gw}/sandboxes/{name}/effective-policy", get(effective_policy))
@@ -110,6 +112,20 @@ fn named_get(method: &'static str) -> MethodRouter<AppState> {
             s.gateways.call_json(&gw, method, request).await.map(ProtoJson)
         },
     )
+}
+
+/// A method that takes only `{"workspace_scope"}`. Gateway errors carry a
+/// fixed text (`sensitive::sanitize`, called directly: a read is neither on
+/// the call allowlist nor audited); errors the WebUI raises itself pass through.
+fn scoped(method: &'static str) -> MethodRouter<AppState> {
+    get(move |State(s): State<AppState>, Path(gw): Path<String>, Query(q): Query<ScopeQuery>| async move {
+        let request = json!({ "workspace_scope": q.workspace()?.selector() });
+        s.gateways
+            .call_json(&gw, method, request)
+            .await
+            .map(ProtoJson)
+            .map_err(|e| if e.grpc_code.is_some() { sensitive::sanitize(method, e) } else { e })
+    })
 }
 
 /// A method that takes the sandbox name (in `name_field`) and a workspace.
